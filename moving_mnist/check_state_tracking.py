@@ -13,8 +13,9 @@ Templates made from the state h^k_{t-1}:
   nmean  the channel mean after the read-out norm N_f (r = +0.97 with the rendered slot)
   dec    the slot rendered alone: decoder(N_f(h^k_{t-1})), without the max over slots
 
-Compared on the same sequences with the checkpoint's own tracker (track4_min) and with the
-dataset velocities (oracle). The prediction protocol is unchanged: frames 16-25 from 15
+Compared on the same sequences with the checkpoint's own tracker (track4_min), with the
+paths of the beam lift (lift.py, velocity 'beam'; parameter-free, uses the whole context), and
+with the dataset velocities (oracle). The prediction protocol is unchanged: frames 16-25 from 15
 context frames, the paths continued at the last context velocity.
 
     python -m moving_mnist.check_state_tracking --runs runs/met_ms1 --n 500
@@ -27,6 +28,7 @@ import time
 import numpy as np
 import torch
 
+from metransformer.lift import MotionLift
 from metransformer.ops import torus_shift
 from moving_mnist.data import TEST_SEED, fixed_set, make_dataset
 from moving_mnist.motion_sweep import cells, generate
@@ -114,6 +116,10 @@ def score(model, x, motion, arms, input_frames, pred_len, batch, device):
                 U_or = torch.zeros(len(xb), 2, input_frames, 2, dtype=torch.long, device=device)
                 U_or[:, :, 1:] = mb[:, :input_frames - 1].transpose(1, 2).long()
                 pred, U = predict(model, ctx, pred_len, "given", U_given=U_or)
+            elif arm.startswith("beam"):
+                width = int(arm[4:] or 8)
+                lift = MotionLift(2, "beam", beam_width=width).to(device)
+                pred, U = predict(model, ctx, pred_len, "given", U_given=lift(ctx)[2])
             else:
                 kind, steps = arm.split("@")
                 pred, U = predict(model, ctx, pred_len, kind, pair_steps=int(steps))
@@ -137,11 +143,15 @@ def main():
     p.add_argument("--runs", nargs="+", default=["runs/met_ms1", "runs/met_ms2", "runs/met_ms3"])
     p.add_argument("--arms", nargs="+",
                    default=["default", "oracle", "mean@4", "dec@4"],
-                   help="default, oracle, or <template>@<pair_steps> with template mean|dec")
+                   help="default, oracle, beam[<width>] (the beam lift's paths), or "
+                        "<template>@<pair_steps> with template mean|nmean|dec")
     p.add_argument("--data", choices=["test", "sweep"], default="test")
     p.add_argument("--regimes", nargs="+", default=["centre", "A:d=1.00", "C:N=1"],
                    help="--data sweep: regimes of motion_sweep.cells()")
     p.add_argument("--n", type=int, default=500)
+    p.add_argument("--rotation", type=float, nargs=2, default=None, metavar=("LO", "HI"),
+                   help="--data test: digits rotating by LO..HI degrees per frame (paired with the "
+                        "rigid test sequences)")
     p.add_argument("--batch", type=int, default=50)
     p.add_argument("--root", default="data")
     p.add_argument("--cache", default=None, help="folder for the generated sequences")
@@ -162,8 +172,10 @@ def main():
         return data
 
     if args.data == "test":
-        sets = {"test": load("test", lambda: fixed_set(make_dataset(
-            args.root, False, 25, input_frames, random=False, seed=TEST_SEED), args.n))}
+        name = "test" if args.rotation is None else "test_rot{:g}-{:g}".format(*args.rotation)
+        sets = {name: load(name, lambda: fixed_set(make_dataset(
+            args.root, False, 25, input_frames, random=False, seed=TEST_SEED,
+            rotation_speed=args.rotation), args.n))}
     else:
         kw = {name: k for name, _, _, k in cells()}
         sets = {r: load(r.replace(":", "_").replace("=", ""),

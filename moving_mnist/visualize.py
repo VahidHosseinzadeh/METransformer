@@ -27,14 +27,16 @@ def slot_states(model, seq, motion, input_frames, pred_len, oracle=False):
                       gt_motion=motion[None] if oracle else None, return_slots=True)
     h, paths = aux["slot_h"][0], aux["paths"][0]
     K, n = h.shape[:2]
-    y = model.norm(h)
+    y = model.slot_features(h)
+    # the patch core's outputs are patch tokens: show the mean of its pixel features instead
+    hidden = h.mean(dim=2) if h.shape[-2:] == seq.shape[-2:] else y.mean(dim=2)
 
     def decode(z):
         return model.decoder(z.reshape(K * n, *z.shape[2:])).view(K, n, *z.shape[-2:])
 
     frames = torch.cat([seq[:input_frames], pred[0, :-1]])[:, 0]
     out = dict(frames=frames, targets=seq[1:n + 1, 0], content=decode(y),
-               placed=decode(torus_shift(y, paths[:, 1:])), hidden=h.mean(dim=2), paths=paths)
+               placed=decode(torus_shift(y, paths[:, 1:])), hidden=hidden, paths=paths)
     return {k: v.float().cpu().numpy() for k, v in out.items()}
 
 

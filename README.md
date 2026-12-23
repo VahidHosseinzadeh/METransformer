@@ -56,6 +56,23 @@ estimator), parameter-free and integer-valued:
 - `pair`: MELSTM's frame-pair velocities, the $K$ peaks of $\mathrm{PC}(X_{t-1},X_t)$
   assigned to the slots by continuity.
 - `oracle`: the dataset's true velocities (diagnostic only).
+- `state` (MET-state): each slot correlates its own transformer output at $t-1$, decoded
+  alone, against $X_t$, as MELSTM tracks with its hidden state; the context then runs frame
+  by frame.
+- `beam`: a beam search over the slot paths of the whole context, parameter-free. A
+  hypothesis is scored by how well the slots' co-moving min-templates, moved back along
+  its paths and max-pooled, rebuild the context frames; at every step each slot proposes
+  the peaks of its template and of the frame pair, and the 8 best hypotheses survive. On
+  the trained MET checkpoints, without retraining, it brings the lost share from 2.1% to
+  0.03% of the test sequences and to at most 0.09% in every regime of MELSTM's motion
+  sweep (MELSTM: 0.44-0.63%). It is not causal within the context.
+- `learned`: MET-state with a learned peak picker: a circular CNN on the
+  phase-correlation surfaces of the slot's template, the frame pair and the other slots
+  gives logits over displacements, the velocity is their argmax (the gauge law holds
+  exactly), and a cross-entropy against the true velocities trains it
+  (`--vel_loss_weight`; `--vel_detach_template` keeps that loss out of the network). On
+  digits that rotate while they move, where every parameter-free model fails (beam: 66% of
+  boundary pairs right), it gets 99% after 5 epochs.
 
 Measured on the first 2000 test sequences (`python -m moving_mnist.check_velocity`).
 The "transport" columns predict with no parameters at all: each slot's co-moving
@@ -80,6 +97,17 @@ min-template, moved along its frozen path, max-pooled over slots.
 - The remaining 2% of boundary errors under the default are mostly the same collapse
   (32 of 39), now starting at $t=4$. A learned template, the transformer's own slot
   output as MELSTM uses its hidden state, is the natural next step.
+
+## Cores
+
+`--core conv` (default) is the core described above. `--core patch` (`metransformer/vit.py`)
+cuts every slot frame into $4\times4$ patches after the lift and runs ViT blocks on them:
+temporal attention per patch position with the lag bias, spatial attention over the
+patches of a frame (relative bias on the patch torus, or `--pos abs`), and an MLP per
+token; the read-out maps tokens back to pixel features. It is exactly motion equivariant
+for motions with $\psi_0=0$, trains 3.4 times faster per step, loses the same sequences as
+MET with the same tracker, and renders about 60 times less precisely (test median
+$7\times10^{-6}$ against $1.2\times10^{-7}$).
 
 ## Moving MNIST protocol
 
@@ -165,8 +193,33 @@ sbatch --job-name=met_ms1 submit_mm.sbatch met 1   # arms: met, met_oracle, met_
 ```
 
 `data` should point at a torchvision MNIST root, e.g. a link to FEConvLSTM's `data/`.
-The dataset code is MELSTM's, copied unchanged
-(`moving_mnist/time_dependent_moving_mnist_dataset.py`).
+The dataset code is MELSTM's (`moving_mnist/time_dependent_moving_mnist_dataset.py`), with
+one addition: `rotation_speed=(lo, hi)` (`--data_rotation LO HI`) makes every digit rotate
+by lo..hi degrees per frame while it moves. Without it the stream is bit-identical to
+MELSTM's; with it, fixed sets keep the digits, positions and motions of the rigid stream.
+
+```bash
+# trained checkpoints with other velocities: own / beam / true (check_state_tracking), the
+# motion sweep with beam paths, and every source of paths on rotating digits
+python -m moving_mnist.check_state_tracking --runs runs/met_ms1 --arms default beam oracle --n 2000
+python -m moving_mnist.motion_sweep --runs runs --arms met --velocity beam
+python -m scripts.eval_paths --run runs/<run> --rotation 2 5 --paths own oracle track beam model_beam
+
+# small cores leave a GPU idle: capture the training step as a CUDA graph and pack runs
+# on one GPU with CUDA MPS (each run alone: ~80 ms per step instead of ~130)
+python -m scripts.profile_core --tag vit -- --core patch --dim 64 --mlp_hidden 128 --cuda_graph
+MPS=1 EXTRA_ARGS="--cuda_graph" sbatch --job-name=vit_set1 submit_pack.sbatch "vit 1" "vit_abs 1" "vit_tf 1"
+
+# a run resubmitted with the same arguments resumes from its last epoch; a stopped run is
+# scored without further training by adding --eval_only (same arguments otherwise: the
+# checkpoint refuses others), which writes results.json with epochs_trained and DONE
+MPS=1 EXTRA_ARGS="--cuda_graph --eval_only" sbatch --job-name=vit_set1_final --time=01:30:00 \
+    submit_pack.sbatch "vit 1" "vit_abs 1" "vit_tf 1"
+```
+
+The cosine schedule runs over `--epochs`: a run stopped early has not annealed (after 22 of
+50 epochs the learning rate is still 64% of its peak), so for a shorter budget set `--epochs`
+rather than stopping a run.
 
 ### Bridges-2 (PSC)
 

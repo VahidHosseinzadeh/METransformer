@@ -7,6 +7,10 @@ range (C). Each checkpoint predicts frames 16-25; per-sequence MSE is saved per 
 make_figures.py normalises every model by its own centre.
 
     python -m moving_mnist.motion_sweep --runs runs --arms met tf
+    python -m moving_mnist.motion_sweep --runs runs --arms met --velocity beam
+
+--velocity swaps the lift's velocity model at test time (the lifts have no parameters, so a
+checkpoint loads unchanged); the errors then go to motion_factors_<velocity>/.
 """
 import argparse
 import glob
@@ -106,6 +110,8 @@ def main():
     p.add_argument("--root", default="data")
     p.add_argument("--n_sequences", type=int, default=5000)
     p.add_argument("--batch", type=int, default=64)
+    p.add_argument("--velocity", default=None,
+                   help="replace the checkpoint's velocity model (--lift motion), e.g. beam")
     args = p.parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -116,6 +122,11 @@ def main():
                 print(f"skipping {d}: not finished")
                 continue
             run_args = argparse.Namespace(**json.load(open(os.path.join(d, "results.json")))["args"])
+            if args.velocity:
+                if run_args.lift != "motion":
+                    print(f"skipping {d}: --velocity needs --lift motion")
+                    continue
+                run_args.velocity = args.velocity
             model = build_model(run_args)
             model.load_state_dict(torch.load(os.path.join(d, "best_model.pth"), map_location="cpu"))
             models[d] = (model.to(device), run_args.lift == "motion" and run_args.velocity == "oracle")
@@ -128,7 +139,7 @@ def main():
         stats = motion_stats(motion)
         for d, (model, oracle) in models.items():
             err = score(model, seqs, motion, device, args.batch, oracle=oracle)
-            out = os.path.join(d, "motion_factors")
+            out = os.path.join(d, "motion_factors" + (f"_{args.velocity}" if args.velocity else ""))
             os.makedirs(out, exist_ok=True)
             np.savez_compressed(os.path.join(out, f"{slug(name)}.npz"), per_seq_err=err,
                                 regime=name, axis=axis, level=level,

@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset
 from torchvision.datasets import MNIST
 from torchvision.transforms import ToTensor
+import torchvision.transforms.functional as TF
 
 
 class TDMovingMNISTDataset(Dataset):
@@ -51,8 +52,30 @@ class TDMovingMNISTDataset(Dataset):
         seed=42,
 
         max_tries=200,
+
+        rotation_speed=None,
+
+        harmonic_shapes=("orbit", "axis", "lissajous"),
+        harmonic_period=(12, 30),
+        harmonic_amp=(0.7, 1.0),
+        harmonic_drift=True,
     ):
+        """motion_mode 'harmonic' (ported from FEConvLSTM branch u-rnn-model): per digit and
+        axis, an integer drift plus a rounded sinusoid, with the shape (harmonic_shapes),
+        integer period in frames (harmonic_period, inclusive), amplitude as a fraction of
+        max_speed (harmonic_amp) and phase drawn per digit; see _generate_harmonic_trajectory.
+        The harmonic_* arguments draw nothing in the other modes, so their streams are unchanged.
+
+        rotation_speed: None (rigid digits, the default stream) or (lo, hi) in degrees per
+        frame. Digit i then rotates about its centre by w_i * t at frame t, with |w_i| drawn
+        uniformly from [lo, hi] and a random sign, while it moves exactly as without rotation:
+        the motions (the velocity ground truth) are those of the digits' centres. For a fixed
+        stream (random=False) the rates come from a separate generator, so the digits, positions
+        and motions are those of the rigid stream with the same seed (paired sequences)."""
         super().__init__()
+        if rotation_speed is not None and (len(rotation_speed) != 2 or rotation_speed[0] > rotation_speed[1]):
+            raise ValueError(f"rotation_speed must be (lo, hi) with lo <= hi, got {rotation_speed!r}")
+        self.rotation_speed = None if rotation_speed is None else tuple(float(v) for v in rotation_speed)
 
         self.mnist     = MNIST(root=root, train=train, download=download)
         self.to_tensor = ToTensor()
@@ -70,6 +93,15 @@ class TDMovingMNISTDataset(Dataset):
         self.smooth_probability = smooth_probability
         self.freeze_after       = freeze_after
 
+        self.harmonic_shapes = tuple(harmonic_shapes)
+        self.harmonic_period = tuple(int(v) for v in harmonic_period)
+        self.harmonic_amp    = tuple(float(v) for v in harmonic_amp)
+        self.harmonic_drift  = bool(harmonic_drift)
+        unknown = set(self.harmonic_shapes) - {"constant", "orbit", "axis", "lissajous"}
+        if not self.harmonic_shapes or unknown:
+            raise ValueError(f"harmonic_shapes must be a non-empty subset of constant, orbit, axis, "
+                             f"lissajous; got {harmonic_shapes!r}")
+
         self.min_center_distance         = min_center_distance
         self.reject_overlap              = reject_overlap
         self.require_distinct_velocities = require_distinct_velocities
@@ -84,6 +116,7 @@ class TDMovingMNISTDataset(Dataset):
 
         self.seed = seed
         self.rng = np.random.RandomState(seed)
+        self.rot_rng = np.random.RandomState(seed + 1_000_003)
 
         self.velocity_grid = [
             (vx, vy)
@@ -128,6 +161,7 @@ class TDMovingMNISTDataset(Dataset):
 
     def reset_rng(self):
         self.rng = np.random.RandomState(self.seed)
+        self.rot_rng = np.random.RandomState(self.seed + 1_000_003)
 
     def __len__(self):
         return len(self.mnist)
@@ -161,12 +195,20 @@ class TDMovingMNISTDataset(Dataset):
         init_tensor = torch.tensor(init_pos, dtype=torch.long)
         positions   = cum + init_tensor.unsqueeze(0)
 
+        rates = None
+        if self.rotation_speed is not None:
+            lo, hi = self.rotation_speed
+            draw = np.random.rand if self.random else self.rot_rng.rand
+            rates = [(lo + (hi - lo) * draw()) * (1.0 if draw() < 0.5 else -1.0) for _ in imgs]
+
         seq = torch.zeros(T, 1, S, S, dtype=imgs[0].dtype)
         for t in range(T):
             frame = torch.zeros(1, S, S)
             for i, img in enumerate(imgs):
                 cx = int(positions[t, i, 0].item())
                 cy = int(positions[t, i, 1].item())
+                if rates is not None and rates[i] * t != 0.0:
+                    img = TF.rotate(img, rates[i] * t, interpolation=TF.InterpolationMode.BILINEAR)
                 frame += torch.roll(img, shifts=(cy, cx), dims=(1, 2))
             seq[t] = frame.clamp(0.0, 1.0)
 
@@ -239,6 +281,9 @@ class TDMovingMNISTDataset(Dataset):
         T = self.seq_len
         N = self.num_digits
 
+        if self.motion_mode == "harmonic":
+            return self._apply_freeze(self._generate_harmonic_trajectory(T, N))
+
         motions = torch.zeros(T, N, 2, dtype=torch.long)
 
         forbidden = []
@@ -295,13 +340,96 @@ class TDMovingMNISTDataset(Dataset):
                 else:
                     raise ValueError(
                         f"Unknown motion_mode '{self.motion_mode}'. Choose from "
-                        f"'constant', 'piecewise', 'stochastic', 'accelerate'."
+                        f"'constant', 'piecewise', 'stochastic', 'accelerate', 'harmonic'."
                     )
 
                 motions[t, i, 0] = new_v[0]
                 motions[t, i, 1] = new_v[1]
 
         return self._apply_freeze(motions)
+
+    def _generate_harmonic_trajectory(self, T, N):
+        """Velocity = integer drift + rounded sinusoid, per axis (FEConvLSTM u-rnn-model):
+
+            vx(t) = dx + round(Ax cos(wx t + px)),   vy(t) = dy + round(Ay cos(wy t + py))
+
+        The trajectory is deterministic once the parameters are drawn, so the future velocity
+        changes, and predictably: the next increment du is a function of past increments (a
+        sinusoid obeys a linear recurrence, and so does its difference). Rounding makes the
+        integer system only approximately linear. Shapes, drawn per digit:
+          constant   A = 0: constant flow.
+          orbit      one amplitude and frequency on both axes, a quarter period apart: the
+                     velocity rotates at a constant rate and the digit traces a circle.
+          axis       one axis oscillates, the other carries only the drift.
+          lissajous  both axes oscillate with independent amplitude, frequency and phase.
+        The integer drift is drawn from the speed budget the oscillation leaves, so
+        |d| + peak|round(A cos)| <= max_speed and the velocity is never clipped (a clip would be
+        a rule on the absolute speed). Digits must differ in their first velocity only (the slots
+        are bootstrapped from the first frame pair); (0, 0) is allowed later."""
+        t = np.arange(T)
+        motions = torch.zeros(T, N, 2, dtype=torch.long)
+        seen = []
+        for i in range(N):
+            for _ in range(max(1, self.max_tries)):
+                vx, vy = self._sample_harmonic_digit(t)
+                v0 = (int(vx[0]), int(vy[0]))
+                if not self.require_distinct_velocities or v0 not in seen:
+                    break
+            seen.append(v0)
+            motions[:, i, 0] = torch.from_numpy(vx)
+            motions[:, i, 1] = torch.from_numpy(vy)
+        return motions
+
+    def _sample_harmonic_digit(self, t):
+        """One digit's parameters -> its integer (T,) vx, vy."""
+        ms = self.max_speed
+        shape = self._choice(self.harmonic_shapes)
+
+        def amp():
+            lo, hi = self.harmonic_amp
+            return (lo + (hi - lo) * self._random()) * ms
+
+        def omega():
+            period = self._randint(self.harmonic_period[0], self.harmonic_period[1] + 1)
+            return 2.0 * np.pi / period * self._choice([-1, +1])
+
+        def phase():
+            return 2.0 * np.pi * self._random()
+
+        if shape == "constant":
+            ax = ay = wx = wy = px = py = 0.0
+        elif shape == "orbit":
+            a, w, ph = amp(), omega(), phase()
+            ax = ay = a
+            wx = wy = w
+            px, py = ph, ph - np.pi / 2
+        elif shape == "axis":
+            a, w, ph = amp(), omega(), phase()
+            ax, ay = (a, 0.0) if self._choice([0, 1]) == 0 else (0.0, a)
+            wx = wy = w
+            px = py = ph
+        else:  # lissajous
+            ax, ay = amp(), amp()
+            wx, wy = omega(), omega()
+            px, py = phase(), phase()
+
+        osc_x = np.round(ax * np.cos(wx * t + px)).astype(np.int64)
+        osc_y = np.round(ay * np.cos(wy * t + py)).astype(np.int64)
+        dx = self._harmonic_drift_draw(ax, shape)
+        dy = self._harmonic_drift_draw(ay, shape)
+        if shape == "constant" and (dx, dy) == (0, 0):
+            dx, dy = self._sample_velocity()
+        return osc_x + dx, osc_y + dy
+
+    def _harmonic_drift_draw(self, amplitude, shape):
+        """An integer offset within the speed budget the oscillation on this axis leaves; always
+        drawn for 'constant' (it is the velocity there), otherwise only with harmonic_drift."""
+        if shape != "constant" and not self.harmonic_drift:
+            return 0
+        budget = self.max_speed - int(np.round(amplitude))
+        if budget <= 0:
+            return 0
+        return self._randint(-budget, budget + 1)
 
     def _apply_freeze(self, motions):
         if self.freeze_after is None:
